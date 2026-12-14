@@ -116,11 +116,8 @@ func (f *CompactMphDomainMatcherFactory) getOrCreateFrom(rule *GeoSiteRule) (*st
 	}
 	errors.LogDebug(context.Background(), "geodata geosite matcher cache MISS ", key)
 
-	s := strmatcher.NewMphValueMatcher()
-	if err := loadSiteMatchers(rule, func(m strmatcher.Matcher) { s.Add(m, 0) }); err != nil {
-		return nil, err
-	}
-	if err := s.Build(); err != nil {
+	s, err := buildCompactSite(rule)
+	if err != nil {
 		return nil, err
 	}
 	f.shared.Store(key, s)
@@ -177,6 +174,46 @@ func (c *CompactMphDomainMatcher) MatchAny(input string) bool {
 		return true
 	}
 	return c.combiner.MatchAny(input)
+}
+
+// A filtered category can be much smaller than its encoded section.
+func buildCompactSite(rule *GeoSiteRule) (*strmatcher.MphValueMatcher, error) {
+	if rule.Attrs != "" {
+		s := strmatcher.NewMphValueMatcher()
+		if err := loadSiteMatchers(rule, func(m strmatcher.Matcher) { s.Add(m, 0) }); err != nil {
+			return nil, err
+		}
+		if err := s.Build(); err != nil {
+			return nil, err
+		}
+		return s, nil
+	}
+	var b *strmatcher.GeoSiteBuilder
+	index := 0
+	err := loadSiteSized(rule.File, rule.Code, rule.Attrs, func(size int) { b = strmatcher.NewGeoSiteBuilder(size) }, func(t Domain_Type, value []byte) {
+		i := index
+		index++
+		if t == Domain_Domain || t == Domain_Full {
+			for _, c := range value {
+				if c >= 128 || (c >= 'A' && c <= 'Z') {
+					value = []byte(strings.ToLower(string(value)))
+					break
+				}
+			}
+			b.Key(value, t == Domain_Full)
+			return
+		}
+		m, err := parseDomain(&Domain{Type: t, Value: string(value)})
+		if err != nil {
+			errors.LogError(context.Background(), "ignore invalid geosite entry in ", rule.File, ":", rule.Code, " at index ", i, ", ", err)
+			return
+		}
+		b.Add(m)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return b.Finish()
 }
 
 // loadSiteMatchers calls add with a matcher for every domain of the geosite rule and logs the invalid ones.

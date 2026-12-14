@@ -59,6 +59,11 @@ func loadIP(file, code string) ([]*CIDR, error) {
 // that has all the "@"-separated attrs. It decodes the entry while reading the file instead of
 // unmarshalling it into a []*Domain, so value is only valid during fn.
 func loadSite(file, code, attrs string, fn func(Domain_Type, []byte)) error {
+	return loadSiteSized(file, code, attrs, nil, fn)
+}
+
+// loadSiteSized reports the encoded section length before decoding any entries.
+func loadSiteSized(file, code, attrs string, reserve func(int), fn func(Domain_Type, []byte)) error {
 	runtime.GC() // peak mem
 	r, size, err := filesystem.OpenAsset(file)
 	if err != nil {
@@ -78,6 +83,9 @@ func loadSite(file, code, attrs string, fn func(Domain_Type, []byte)) error {
 	}
 	unmarshalErr := func(err error) error {
 		return errors.New("error unmarshal Site in ", file, ":", code).Base(err)
+	}
+	if reserve != nil {
+		reserve(n)
 	}
 	d := newSiteDecoder(attrs, fn)
 	for n > 0 {
