@@ -7,8 +7,8 @@ import (
 	"unsafe"
 )
 
-// GeoSiteBuilder builds a single-value matcher. Keys are copied before the decoder reuses its buffer.
-type GeoSiteBuilder struct {
+// CompactMphBuilder builds a single-value matcher. Keys are copied before the decoder reuses its buffer.
+type CompactMphBuilder struct {
 	data     []byte
 	full     []byte
 	both     []byte
@@ -18,12 +18,12 @@ type GeoSiteBuilder struct {
 	reserve  int
 }
 
-func NewGeoSiteBuilder(size int) *GeoSiteBuilder {
-	return &GeoSiteBuilder{out: NewMphValueMatcher(), reserve: min(size, 64<<20)}
+func NewCompactMphBuilder(size int) *CompactMphBuilder {
+	return &CompactMphBuilder{out: NewMphValueMatcher(), reserve: min(size, 64<<20)}
 }
 
 // Add handles patterns that need the regular matcher implementations.
-func (b *GeoSiteBuilder) Add(m Matcher) {
+func (b *CompactMphBuilder) Add(m Matcher) {
 	switch v := m.(type) {
 	case FullMatcher:
 		b.Key([]byte(v), true)
@@ -34,7 +34,7 @@ func (b *GeoSiteBuilder) Add(m Matcher) {
 	}
 }
 
-func (b *GeoSiteBuilder) addStock(k []byte, full bool) {
+func (b *CompactMphBuilder) addStock(k []byte, full bool) {
 	if full {
 		b.fallback.AddFullMatcher(FullMatcher(k), 0)
 	} else {
@@ -42,7 +42,7 @@ func (b *GeoSiteBuilder) addStock(k []byte, full bool) {
 	}
 }
 
-func (b *GeoSiteBuilder) convert() {
+func (b *CompactMphBuilder) convert() {
 	b.fallback = NewMphMatcherGroup()
 	for i, p := 0, 0; p < len(b.data); i++ {
 		n := int(b.data[p])
@@ -53,10 +53,10 @@ func (b *GeoSiteBuilder) convert() {
 	b.full = nil
 }
 
-func (b *GeoSiteBuilder) isFull(i int) bool { return i/8 < len(b.full) && b.full[i/8]&(1<<(i%8)) != 0 }
+func (b *CompactMphBuilder) isFull(i int) bool { return i/8 < len(b.full) && b.full[i/8]&(1<<(i%8)) != 0 }
 
 // Key adds a lowercase full or suffix pattern with value zero.
-func (b *GeoSiteBuilder) Key(k []byte, full bool) {
+func (b *CompactMphBuilder) Key(k []byte, full bool) {
 	if b.fallback == nil && (len(k) == 0 || len(k) > 254 || k[0] == '.' || len(b.data)+len(k)+3 >= mphOffMask) {
 		b.convert()
 	}
@@ -79,8 +79,8 @@ func (b *GeoSiteBuilder) Key(k []byte, full bool) {
 }
 
 // Finish transfers ownership of the record storage to the matcher.
-func (b *GeoSiteBuilder) Finish() (*MphValueMatcher, error) {
-	defer func() { *b = GeoSiteBuilder{} }()
+func (b *CompactMphBuilder) Finish() (*MphValueMatcher, error) {
+	defer func() { *b = CompactMphBuilder{} }()
 	if b.count > 0 && b.fallback == nil {
 		g, err := b.placeArena()
 		if err != nil {
@@ -101,7 +101,7 @@ func (b *GeoSiteBuilder) Finish() (*MphValueMatcher, error) {
 	return b.out, nil
 }
 
-func (b *GeoSiteBuilder) placeArena() (*MphMatcherGroup, error) {
+func (b *CompactMphBuilder) placeArena() (*MphMatcherGroup, error) {
 	n := b.count
 	g := &MphMatcherGroup{mul: mphMultipliers[0], n0: uint32(max(1, n/3)), n1: uint32(max(1, n+n/99))}
 	// Count records per bucket, then fill each range backwards so ends
@@ -175,7 +175,7 @@ func (b *GeoSiteBuilder) placeArena() (*MphMatcherGroup, error) {
 	aligned := (len(arena) + 3) &^ 3
 	end64 := int64(aligned) + int64(g.n1)*4 + int64(g.n0)*2
 	if end64 > int64(^uint(0)>>1) {
-		return nil, errors.New("GeoSite tables exceed addressable memory")
+		return nil, errors.New("compact MPH tables exceed addressable memory")
 	}
 	end := int(end64)
 	if cap(arena) < end || cap(arena)-end > end/32 {
@@ -249,14 +249,14 @@ func (b *GeoSiteBuilder) placeArena() (*MphMatcherGroup, error) {
 	return g, nil
 }
 
-func (b *GeoSiteBuilder) compact(offsets []uint32, dropped int) (*MphMatcherGroup, error) {
+func (b *CompactMphBuilder) compact(offsets []uint32, dropped int) (*MphMatcherGroup, error) {
 	key := func(v uint32) []byte { p := v & mphOffMask; return b.data[p+1 : p+1+uint32(b.data[p])] }
 	if dropped == 0 {
 		return nil, errors.New("skewed buckets")
 	}
 
 	unique := len(offsets) - dropped
-	out := NewGeoSiteBuilder(0)
+	out := NewCompactMphBuilder(0)
 	size := 0
 	for _, v := range offsets {
 		if v != 0 {

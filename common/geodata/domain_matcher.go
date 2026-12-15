@@ -188,9 +188,9 @@ func buildCompactSite(rule *GeoSiteRule) (*strmatcher.MphValueMatcher, error) {
 		}
 		return s, nil
 	}
-	var b *strmatcher.GeoSiteBuilder
+	var b *strmatcher.CompactMphBuilder
 	index := 0
-	err := loadSiteSized(rule.File, rule.Code, rule.Attrs, func(size int) { b = strmatcher.NewGeoSiteBuilder(size) }, func(t Domain_Type, value []byte) {
+	err := loadSiteSized(rule.File, rule.Code, rule.Attrs, func(size int) { b = strmatcher.NewCompactMphBuilder(size) }, func(t Domain_Type, value []byte) {
 		i := index
 		index++
 		if t == Domain_Domain || t == Domain_Full {
