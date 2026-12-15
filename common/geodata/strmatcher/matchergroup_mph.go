@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"encoding/binary"
 	"errors"
+	"iter"
 	"math"
 	"runtime"
 	"slices"
@@ -53,9 +54,10 @@ type MphMatcherGroup struct {
 	single uint32 // the only value if !multi
 	multi  bool
 
-	// build only: the records in Add order, without values, the flags | offset of each, and their values if multi
+	// During construction, tags packs two sets of flags per byte. Zero means Domain.
 	buf    []byte
-	recs   []uint32
+	count  int
+	tags   []byte
 	values []uint32
 }
 
@@ -103,16 +105,23 @@ func addPattern[T string | []byte](g *MphMatcherGroup, pattern T, flag uint32, v
 }
 
 func addRecord[T string | []byte](g *MphMatcherGroup, pattern T, flag uint32, value uint32) {
-	if len(g.recs) == 0 {
+	if g.count == 0 {
 		g.single = value
 	} else if value != g.single && !g.multi {
 		g.multi = true
-		g.values = slices.Repeat([]uint32{g.single}, len(g.recs))
+		g.values = slices.Repeat([]uint32{g.single}, g.count)
 	}
 	if g.multi {
 		g.values = append(g.values, value)
 	}
-	g.recs = append(g.recs, flag|uint32(len(g.buf))&mphOffMask) // Build fails if an offset does not fit
+	if flag != mphDomain {
+		i := g.count / 2
+		if i >= len(g.tags) {
+			g.tags = append(g.tags, make([]byte, i+1-len(g.tags))...)
+		}
+		g.tags[i] |= byte(flag>>29) << uint(4*(g.count%2))
+	}
+	g.count++
 	g.buf = append(appendMphLen(g.buf, len(pattern)), pattern...)
 }
 
@@ -143,55 +152,67 @@ func (g *MphMatcherGroup) Build() error {
 	if len(g.buf) > mphOffMask {
 		return errors.New("too many rules for MphMatcherGroup")
 	}
-	recs := g.writeRecords()
-	runtime.GC() // peak mem: the patterns as they were added may still be there
+	var records iter.Seq[uint32]
+	if g.multi {
+		recs := g.writeRecords()
+		g.count = len(recs)
+		records = slices.Values(recs)
+	} else {
+		g.buf = g.seal(g.buf, g.count == 0)
+		records = g.records
+	}
+	defer func() { g.buf = nil; g.tags = nil }()
+	runtime.GC()
 	if len(g.arena) > mphOffMask {
 		return errors.New("too many rules for MphMatcherGroup")
 	}
-	hashes := make([]uint64, len(recs))
 	for _, mul := range mphMultipliers {
-		for i, rec := range recs {
-			hashes[i] = mphMix(mphHash(mul, g.recKey(rec)))
-		}
 		g.mul = mul
-		if err := g.place(recs, hashes); err != errMphCollision {
+		if err := g.place(g.count, records); err != errMphCollision {
 			return err
 		}
 	}
 	return errMphCollision
 }
 
-// writeRecords makes arena of one record per distinct pattern and returns flags | offset of each.
-func (g *MphMatcherGroup) writeRecords() []uint32 {
-	if !g.multi {
-		// buf holds the records as they stay, only what is added again is dropped
-		recs := g.recs
-		slices.SortFunc(recs, func(a, b uint32) int { return bytes.Compare(g.bufKey(a), g.bufKey(b)) })
-		n := 0
-		for _, rec := range recs {
-			if n > 0 && bytes.Equal(g.bufKey(recs[n-1]), g.bufKey(rec)) {
-				recs[n-1] |= rec &^ mphOffMask
-				continue
-			}
-			recs[n] = rec
-			n++
+// Walk encoded records in input order without allocating an offset per key.
+func (g *MphMatcherGroup) records(yield func(uint32) bool) {
+	off := 0
+	for i := range g.count {
+		flag := uint32(0)
+		if i/2 < len(g.tags) {
+			flag = uint32(g.tags[i/2]>>uint(4*(i%2))&7) << 29
 		}
-		arena := g.buf
-		g.buf, g.recs = nil, nil
-		g.seal(arena, n == 0)
-		return recs[:n]
+		if flag == 0 {
+			flag = mphDomain
+		}
+		if !yield(uint32(off) | flag) {
+			return
+		}
+		n := int(g.buf[off])
+		off++
+		if n == 255 {
+			size, k := binary.Uvarint(g.buf[off:])
+			off += k
+			n = int(size)
+		}
+		off += n
 	}
+}
+
+func (g *MphMatcherGroup) writeRecords() []uint32 {
+	offsets := slices.AppendSeq(make([]uint32, 0, g.count), g.records)
 	// Equal patterns become neighbours in Add order, so their values keep their priority
-	order := make([]uint32, len(g.recs))
+	order := make([]uint32, g.count)
 	for i := range order {
 		order[i] = uint32(i)
 	}
-	key := func(i uint32) []byte { return g.bufKey(g.recs[i]) }
+	key := func(i uint32) []byte { return g.bufKey(offsets[i]) }
 	slices.SortFunc(order, func(a, b uint32) int {
 		return cmp.Or(bytes.Compare(key(a), key(b)), cmp.Compare(a, b))
 	})
 
-	size := len(g.buf) + 2 + 3*len(g.recs)
+	size := len(g.buf) + 2 + 3*g.count
 	arena := make([]byte, 0, size)
 	recs := make([]uint32, 0, len(order))
 	var vals [len(mphKinds)][]uint32
@@ -203,7 +224,7 @@ func (g *MphMatcherGroup) writeRecords() []uint32 {
 		for ; i < len(order) && bytes.Equal(key(order[i]), k); i++ {
 			value := g.values[order[i]]
 			for t, flag := range mphKinds {
-				if g.recs[order[i]]&flag != 0 && !slices.Contains(vals[t], value) {
+				if offsets[order[i]]&flag != 0 && !slices.Contains(vals[t], value) {
 					vals[t] = append(vals[t], value)
 				}
 			}
@@ -222,13 +243,13 @@ func (g *MphMatcherGroup) writeRecords() []uint32 {
 		}
 		recs = append(recs, rec)
 	}
-	g.buf, g.recs, g.values = nil, nil, nil
+	g.buf, g.values = nil, nil
 	g.seal(arena, false)
 	return recs
 }
 
 // seal makes arena what lookups read. It is not written after this.
-func (g *MphMatcherGroup) seal(arena []byte, empty bool) {
+func (g *MphMatcherGroup) seal(arena []byte, empty bool) []byte {
 	if size := len(arena) + 2; cap(arena) < size || cap(arena)-size > size/32 {
 		arena = append(make([]byte, 0, size), arena...)
 	}
@@ -238,12 +259,19 @@ func (g *MphMatcherGroup) seal(arena []byte, empty bool) {
 		arena = append(arena, 0)
 	}
 	g.arena = unsafe.String(unsafe.SliceData(arena), len(arena))
+	return arena
 }
 
-// place fills level0, level1 and fp: records are bucketed by hash, and each bucket, largest first, gets
-// the first seed that puts all its records in free slots.
-func (g *MphMatcherGroup) place(recs []uint32, hashes []uint64) error {
-	r := len(recs)
+// place groups entries by hash and visits the largest buckets first.
+// Each bucket uses the first seed that maps its keys to free slots.
+func (g *MphMatcherGroup) place(r int, records iter.Seq[uint32]) error {
+	hash := func(rec uint32) uint64 {
+		p := rec & mphOffMask
+		if n := g.arena[p]; n < 255 {
+			return mphMix(mphHash(g.mul, g.arena[p+1:p+1+uint32(n)]))
+		}
+		return mphMix(mphHash(g.mul, g.recKey(rec)))
+	}
 	n0, n1 := max(1, r/3), max(1, r+r/99)
 	g.n0, g.n1 = uint32(n0), uint32(n1)
 	g.level0 = make([]uint16, n0)
@@ -251,63 +279,106 @@ func (g *MphMatcherGroup) place(recs []uint32, hashes []uint64) error {
 	g.fp = make([]uint8, n1)
 
 	start := make([]uint32, n0+1)
-	for _, h := range hashes {
-		start[g.bucket(h)+1]++
+	for rec := range records {
+		start[g.bucket(hash(rec))]++
 	}
-	for b := range n0 {
-		start[b+1] += start[b]
+	for i := 1; i < len(start); i++ {
+		start[i] += start[i-1]
 	}
 	members := make([]uint32, r)
-	fill := slices.Clone(start[:n0])
-	for i, h := range hashes {
-		b := g.bucket(h)
-		members[fill[b]] = uint32(i)
-		fill[b]++
+	for rec := range records {
+		b := g.bucket(hash(rec))
+		start[b]--
+		members[start[b]] = rec
 	}
-	fill = nil
+	var longest uint32
+	for i := range n0 {
+		longest = max(longest, start[i+1]-start[i])
+	}
 	buckets := make([]uint32, n0)
-	for b := range buckets {
-		buckets[b] = uint32(b)
+	// Stable counting sort by descending bucket width.
+	pos := make([]int, int(longest)+1)
+	for i := range n0 {
+		pos[start[i+1]-start[i]]++
 	}
-	slices.SortStableFunc(buckets, func(a, b uint32) int {
-		return cmp.Compare(start[b+1]-start[b], start[a+1]-start[a])
-	})
-
+	for i := len(pos) - 2; i >= 0; i-- {
+		pos[i] += pos[i+1]
+	}
+	for i := n0 - 1; i >= 0; i-- {
+		w := start[i+1] - start[i]
+		pos[w]--
+		buckets[pos[w]] = uint32(i)
+	}
+	unique := 0
 	occupied := make([]uint64, (n1+63)/64)
 	var slots []uint32
+	var hashes []uint64
 next:
 	for _, b := range buckets {
 		m := members[start[b]:start[b+1]]
 		if len(m) == 0 {
 			break
 		}
-		for i := range m {
-			for j := range i {
-				if hashes[m[i]] == hashes[m[j]] {
-					return errMphCollision // no seed can separate them
+		// Combine duplicate keys before attempting to place this bucket.
+		if len(m) > 64 {
+			slices.SortFunc(m, func(a, b uint32) int { return strings.Compare(g.recKey(a), g.recKey(b)) })
+			n := 0
+			for _, rec := range m {
+				if n > 0 && g.recKey(m[n-1]) == g.recKey(rec) {
+					m[n-1] |= rec &^ mphOffMask
+					continue
 				}
+				m[n] = rec
+				n++
 			}
+			m = m[:n]
 		}
+		hashes = hashes[:0]
+		for _, rec := range m {
+			h := hash(rec)
+			if j := slices.Index(hashes, h); j >= 0 {
+				if g.recKey(m[j]) != g.recKey(rec) {
+					return errMphCollision
+				}
+				m[j] |= rec &^ mphOffMask
+				continue
+			}
+			m[len(hashes)] = rec
+			hashes = append(hashes, h)
+		}
+		m = m[:len(hashes)]
 	search:
 		for seed := range math.MaxUint16 + 1 {
 			slots = slots[:0]
-			for _, ri := range m {
-				s := g.slot(hashes[ri], uint16(seed))
+			for _, h := range hashes {
+				s := g.slot(h, uint16(seed))
 				if occupied[s/64]&(1<<(s%64)) != 0 || slices.Contains(slots, s) {
 					continue search
 				}
 				slots = append(slots, s)
 			}
+			unique += len(m)
 			for k, ri := range m {
 				s := slots[k]
 				occupied[s/64] |= 1 << (s % 64)
-				g.level1[s] = recs[ri]
-				g.fp[s] = uint8(hashes[ri])
+				g.level1[s] = ri
+				g.fp[s] = uint8(hashes[k])
 			}
 			g.level0[b] = uint16(seed)
 			continue next
 		}
 		return errors.New("strmatcher: no seed found for a bucket in MphMatcherGroup")
+	}
+	if r-unique > r/64 {
+		// Rebuild once with the merged records to release oversized tables.
+		n := 0
+		for _, rec := range g.level1 {
+			if rec != 0 {
+				members[n] = rec
+				n++
+			}
+		}
+		return g.place(n, slices.Values(members[:n]))
 	}
 	return nil
 }

@@ -57,7 +57,7 @@ func loadIP(file, code string) ([]*CIDR, error) {
 
 // loadSite calls fn, in file order, with the type and value of every domain of the geosite code
 // that has all the "@"-separated attrs. It decodes the entry while reading the file instead of
-// unmarshalling it into a []*Domain, so value is only valid during fn. grow, if set, gets the length of the entry first.
+// unmarshalling it into a []*Domain, so value is only valid during fn. grow, if set, gets a capacity hint before the first record.
 func loadSite(file, code, attrs string, grow func(int), fn func(Domain_Type, []byte)) error {
 	runtime.GC() // peak mem
 	r, size, err := filesystem.OpenAsset(file)
@@ -80,7 +80,7 @@ func loadSite(file, code, attrs string, grow func(int), fn func(Domain_Type, []b
 		return errors.New("error unmarshal Site in ", file, ":", code).Base(err)
 	}
 	if grow != nil {
-		grow(n)
+		grow(siteBufferSize(r, br, n))
 	}
 	d := newSiteDecoder(attrs, fn)
 	for n > 0 {
@@ -108,6 +108,124 @@ func loadSite(file, code, attrs string, grow func(int), fn func(Domain_Type, []b
 		}
 	}
 	return nil
+}
+
+// siteBufferSize counts the encoded keys and padding that seal needs. A
+// SectionReader leaves the buffered loader at the start of the same section.
+// If the probe cannot finish, keep the original hint and let loadSite validate it.
+func siteBufferSize(r io.Reader, br *bufio.Reader, n int) int {
+	if n <= br.Size() {
+		return n
+	}
+	f, ok := r.(interface {
+		io.ReaderAt
+		io.Seeker
+	})
+	if !ok {
+		return n
+	}
+	pos, err := f.Seek(0, io.SeekCurrent)
+	if err != nil || pos < int64(br.Buffered()) {
+		return n
+	}
+	probe := bufio.NewReaderSize(io.NewSectionReader(f, pos-int64(br.Buffered()), int64(n)), br.Size())
+	size := int64(2)
+	add := func(length int) {
+		size += int64(length) + 1
+		if length >= 255 {
+			size += int64(protowire.SizeVarint(uint64(length)))
+		}
+	}
+	for left := n; left > 0; {
+		w, err := probe.Peek(min(left, probe.Size()))
+		if err != nil {
+			return n
+		}
+		used := 0
+		for used < len(w) {
+			b := w[used:]
+			if b[0] != 0x12 { // Not a GeoSite.domain entry.
+				num, typ, k := protowire.ConsumeField(b)
+				if num == 2 && typ == protowire.BytesType {
+					return n
+				} // Non-minimal tag.
+				if k < 0 {
+					break
+				}
+				used += k
+				continue
+			}
+			entry, k := protowire.ConsumeBytes(b[1:])
+			if k < 0 {
+				break
+			}
+			used += 1 + k
+			v, ok := siteKeyHint(entry)
+			if !ok {
+				return n
+			}
+			if v == nil {
+				continue
+			}
+			length := len(v)
+			for _, c := range v {
+				if c >= utf8.RuneSelf {
+					length = len(strings.ToLower(string(v)))
+					break
+				}
+			}
+			add(length)
+			if len(v) > 0 && v[0] == '.' {
+				add(length - 1)
+			}
+		}
+		if used == 0 || size > int64(n) {
+			return n
+		}
+		probe.Discard(used)
+		left -= used
+	}
+	return int(size)
+}
+
+// siteKeyHint reads just the type and value headers. Attribute payloads and
+// unknown fields are skipped. The normal decoder validates the entire entry.
+func siteKeyHint(b []byte) ([]byte, bool) {
+	var t Domain_Type
+	var v []byte
+	for len(b) > 0 {
+		var k int
+		switch b[0] {
+		case 0x08: // Domain.type
+			var x uint64
+			x, k = protowire.ConsumeVarint(b[1:])
+			t = Domain_Type(x)
+		case 0x12: // Domain.value
+			v, k = protowire.ConsumeBytes(b[1:])
+		default:
+			num, typ, used := protowire.ConsumeField(b)
+			if num == 1 && typ == protowire.VarintType || num == 2 && typ == protowire.BytesType {
+				return nil, false
+			}
+			k = used
+			if k < 0 {
+				return nil, false
+			}
+			b = b[k:]
+			continue
+		}
+		if k < 0 {
+			return nil, false
+		}
+		b = b[1+k:]
+	}
+	if t != Domain_Domain && t != Domain_Full {
+		return nil, true
+	}
+	if v == nil {
+		return []byte{}, true
+	}
+	return v, true
 }
 
 func decodeVarint(br *bufio.Reader) (uint64, error) {
