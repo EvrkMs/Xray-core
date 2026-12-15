@@ -13,7 +13,6 @@ import (
 	"github.com/xtls/xray-core/common/platform/filesystem"
 
 	"google.golang.org/protobuf/encoding/protowire"
-	"google.golang.org/protobuf/proto"
 )
 
 func checkFile(file, code string) error {
@@ -42,23 +41,59 @@ func loadFile(file, code string) ([]byte, error) {
 	return bs, nil
 }
 
-func loadIP(file, code string) ([]*CIDR, error) {
-	bs, err := loadFile(file, code)
-	if err != nil {
-		return nil, err
+// loadIP feeds one CIDR at a time to the IP set builder. The callback
+// must consume the address before the reader reuses the current window.
+func loadIP(file, code string, add func(*CIDR)) error {
+	return loadSection(file, code, "IP", nil, ipFields(add))
+}
+
+func ipFields(add func(*CIDR)) func(protoField) error {
+	var cidr CIDR
+	return func(f protoField) error {
+		if f.typ != protowire.BytesType {
+			return nil
+		}
+		switch f.num {
+		case 1:
+			if !utf8.Valid(f.v) {
+				return errInvalidUTF8
+			}
+		case 2:
+			cidr.Ip = nil
+			cidr.Prefix = 0
+			for b := f.v; len(b) > 0; {
+				field, n, err := consumeField(b)
+				if err != nil {
+					return err
+				}
+				b = b[n:]
+				switch {
+				case field.num == 1 && field.typ == protowire.BytesType:
+					cidr.Ip = field.v
+				case field.num == 2 && field.typ == protowire.VarintType:
+					cidr.Prefix = uint32(field.x)
+				}
+			}
+			add(&cidr)
+		}
+		return nil
 	}
-	defer runtime.GC() // peak mem
-	var geoip GeoIP
-	if err := proto.Unmarshal(bs, &geoip); err != nil {
-		return nil, errors.New("error unmarshal IP in ", file, ":", code).Base(err)
-	}
-	return geoip.Cidr, nil
 }
 
 // loadSite calls fn, in file order, with the type and value of every domain of the geosite code
 // that has all the "@"-separated attrs. It decodes the entry while reading the file instead of
 // unmarshalling it into a []*Domain, so value is only valid during fn.
 func loadSite(file, code, attrs string, fn func(Domain_Type, []byte)) error {
+	return loadSiteSized(file, code, attrs, nil, fn)
+}
+
+// loadSiteSized supplies a capacity hint before decoding the first rule.
+func loadSiteSized(file, code, attrs string, reserve func(int), fn func(Domain_Type, []byte)) error {
+	d := newSiteDecoder(attrs, fn)
+	return loadSection(file, code, "Site", reserve, d.field)
+}
+
+func loadSection(file, code, kind string, reserve func(int), field func(protoField) error) error {
 	runtime.GC() // peak mem
 	r, size, err := filesystem.OpenAsset(file)
 	if err != nil {
@@ -77,34 +112,143 @@ func loadSite(file, code, attrs string, fn func(Domain_Type, []byte)) error {
 		return errors.New("failed to load code ", code, " from ", file).Base(err)
 	}
 	unmarshalErr := func(err error) error {
-		return errors.New("error unmarshal Site in ", file, ":", code).Base(err)
+		return errors.New("error unmarshal ", kind, " in ", file, ":", code).Base(err)
 	}
-	d := newSiteDecoder(attrs, fn)
+	if reserve != nil {
+		reserve(siteCapacity(r, br, n))
+	}
+
 	for n > 0 {
 		w, err := br.Peek(min(n, br.Size()))
 		if err != nil {
 			return loadErr(err)
 		}
-		used, err := d.decode(w, len(w) < n)
+		used, err := decodeFields(w, len(w) < n, field)
 		if err != nil {
 			return unmarshalErr(err)
 		}
+
 		if used == 0 {
-			break // a field longer than the buffer
+			// A single large domain or unknown field can exceed the window.
+			// Read just that field, then continue streaming the rest of the section.
+			length := n
+			_, typ, header := protowire.ConsumeTag(w)
+			if header > 0 && typ == protowire.BytesType {
+				size, k := protowire.ConsumeVarint(w[header:])
+				if k <= 0 || size > uint64(n-header-k) {
+					return unmarshalErr(io.ErrUnexpectedEOF)
+				}
+				length = header + k + int(size)
+			}
+			buf := make([]byte, length)
+			if _, err := io.ReadFull(br, buf); err != nil {
+				return loadErr(err)
+			}
+			if _, err := decodeFields(buf, false, field); err != nil {
+				return unmarshalErr(err)
+			}
+			n -= length
+			continue
 		}
 		br.Discard(used)
 		n -= used
 	}
-	if n > 0 {
-		w := make([]byte, n)
-		if _, err := io.ReadFull(br, w); err != nil {
-			return loadErr(err)
+	return nil
+}
+
+// siteCapacity measures complete records without disturbing the loader cursor.
+// Streams without random access keep the one-window estimate.
+func siteCapacity(r io.Reader, br *bufio.Reader, n int) int {
+	const limit = 64 << 20
+	keys := int64(0)
+	d := newSiteDecoder("", func(t Domain_Type, v []byte) {
+		if t != Domain_Domain && t != Domain_Full {
+			return
 		}
-		if _, err := d.decode(w, false); err != nil {
-			return unmarshalErr(err)
+		for _, c := range v {
+			if c >= 128 {
+				v = []byte(strings.ToLower(string(v)))
+				break
+			}
+		}
+		keys += siteRecordSize(len(v))
+		if len(v) > 0 && v[0] == '.' {
+			keys += siteRecordSize(len(v) - 1)
+		}
+	})
+	scan := br
+	if n > br.Size() {
+		if f, ok := r.(interface {
+			io.ReaderAt
+			io.Seeker
+		}); ok {
+			if pos, err := f.Seek(0, io.SeekCurrent); err == nil && pos >= int64(br.Buffered()) {
+				scan = bufio.NewReaderSize(io.NewSectionReader(f, pos-int64(br.Buffered()), int64(n)), br.Size())
+			}
 		}
 	}
-	return nil
+	for left := n; left > 0; {
+		w, err := scan.Peek(min(left, scan.Size()))
+		if err != nil {
+			return min(n, limit)
+		}
+		used, err := measureSiteWindow(w, len(w) < left, d)
+		if err != nil || used == 0 {
+			return min(n, limit)
+		}
+		if keys >= limit {
+			return limit
+		}
+		if scan == br {
+			if used == n {
+				break
+			}
+			estimate := int64(min(n, limit)) * keys / int64(used)
+			return int(min(limit, estimate+estimate/10))
+		}
+		scan.Discard(used)
+		left -= used
+	}
+	return int(keys)
+}
+
+// A short Domain with only type and value has one-byte tags and lengths.
+// This shortcut only sizes the allocation. The loader still validates every field.
+func measureSiteWindow(w []byte, more bool, d *siteDecoder) (int, error) {
+	used := 0
+	for len(w) > 0 {
+		if len(w) >= 6 && w[0] == 0x12 && w[1] < 128 && w[2] == 0x08 && w[3] <= byte(Domain_Full) && w[4] == 0x12 && int(w[5])+4 == int(w[1]) {
+			n := 2 + int(w[1])
+			if n > len(w) {
+				break
+			}
+			d.fn(Domain_Type(w[3]), w[6:n])
+			w = w[n:]
+			used += n
+			continue
+		}
+		f, n, err := consumeField(w)
+		if err == io.ErrUnexpectedEOF && more {
+			break
+		}
+		if err != nil {
+			return used, err
+		}
+		if err = d.field(f); err != nil {
+			return used, err
+		}
+		w = w[n:]
+		used += n
+	}
+	return used, nil
+}
+
+func siteRecordSize(n int) int64 {
+	size := int64(n) + 1
+	if n >= 255 {
+		size += int64(protowire.SizeVarint(uint64(n)))
+	}
+	return size
 }
 
 func decodeVarint(br *bufio.Reader) (uint64, error) {
@@ -248,6 +392,10 @@ func newSiteDecoder(attrs string, fn func(Domain_Type, []byte)) *siteDecoder {
 // calls fn for every domain that has all attrs and returns how many bytes it used. A field cut off
 // by the end of b is an error unless more is set. It accepts and rejects what proto.Unmarshal does.
 func (d *siteDecoder) decode(b []byte, more bool) (int, error) {
+	return decodeFields(b, more, d.field)
+}
+
+func decodeFields(b []byte, more bool, field func(protoField) error) (int, error) {
 	used := 0
 	for used < len(b) {
 		f, n, err := consumeField(b[used:])
@@ -258,25 +406,32 @@ func (d *siteDecoder) decode(b []byte, more bool) (int, error) {
 			return used, err
 		}
 		used += n
-		if f.typ != protowire.BytesType {
-			continue
-		}
-		switch f.num {
-		case 1: // code
-			if !utf8.Valid(f.v) {
-				return used, errInvalidUTF8
-			}
-		case 2: // domain
-			t, value, err := decodeDomain(f.v, d.want, d.has)
-			if err != nil {
-				return used, err
-			}
-			if !slices.Contains(d.has, false) {
-				d.fn(t, value)
-			}
+		if err := field(f); err != nil {
+			return used, err
 		}
 	}
 	return used, nil
+}
+
+func (d *siteDecoder) field(f protoField) error {
+	if f.typ != protowire.BytesType {
+		return nil
+	}
+	switch f.num {
+	case 1: // code
+		if !utf8.Valid(f.v) {
+			return errInvalidUTF8
+		}
+	case 2: // domain
+		t, value, err := decodeDomain(f.v, d.want, d.has)
+		if err != nil {
+			return err
+		}
+		if !slices.Contains(d.has, false) {
+			d.fn(t, value)
+		}
+	}
+	return nil
 }
 
 // decodeDomain decodes an encoded Domain and sets has[i] if one of its attributes has the key want[i].

@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"encoding/binary"
 	"errors"
+	"iter"
 	"math"
 	"slices"
 	"strings"
@@ -108,17 +109,16 @@ func (g *MphMatcherGroup) Build() error {
 	if len(g.arena) > mphOffMask {
 		return errors.New("too many rules for MphMatcherGroup")
 	}
-	hashes := make([]uint64, len(recs))
-	for _, mul := range mphMultipliers {
-		for i, rec := range recs {
-			hashes[i] = mphMix(mphHash(mul, g.recKey(rec)))
-		}
-		g.mul = mul
-		if err := g.place(recs, hashes); err != errMphCollision {
-			return err
-		}
-	}
-	return errMphCollision
+
+	g.sizeTables(len(recs))
+
+	_, err := g.place(len(recs), recs, nil)
+	return err
+}
+
+func (g *MphMatcherGroup) sizeTables(n int) {
+	g.n0 = uint32(max(1, n/3))
+	g.n1 = uint32(max(1, n+n/99))
 }
 
 // writeRecords writes one record per distinct pattern to arena and returns flags | offset of each.
@@ -190,80 +190,197 @@ func (g *MphMatcherGroup) writeRecords() []uint32 {
 	if cap(arena)-len(arena) > len(arena)/32 {
 		arena = slices.Clone(arena)
 	}
-	g.arena = unsafe.String(unsafe.SliceData(arena), len(arena)) // arena is not written after this
+	g.setArena(arena)
 	return recs
 }
 
-// place fills level0, level1 and fp: records are bucketed by hash, and each bucket, largest first, gets
-// the first seed that puts all its records in free slots.
-func (g *MphMatcherGroup) place(recs []uint32, hashes []uint64) error {
-	r := len(recs)
-	n0, n1 := max(1, r/3), max(1, r+r/99)
-	g.n0, g.n1 = uint32(n0), uint32(n1)
-	g.level0 = make([]uint16, n0)
-	g.level1 = make([]uint32, n1)
-	g.fp = make([]uint8, n1)
+// setArena takes ownership of the records. Callers must never modify them afterward.
+func (g *MphMatcherGroup) setArena(arena []byte) {
+	g.arena = unsafe.String(unsafe.SliceData(arena), len(arena))
+}
 
-	start := make([]uint32, n0+1)
-	for _, h := range hashes {
-		start[g.bucket(h)+1]++
+// place uses cached hashes for the sorted records from writeRecords.
+// Compact builders replay the records and only need hashes for one bucket.
+func (g *MphMatcherGroup) place(n int, recs []uint32, records iter.Seq[uint32]) ([]uint32, error) {
+	var cached []uint64
+	if records == nil {
+		cached = make([]uint64, n)
 	}
-	for b := range n0 {
-		start[b+1] += start[b]
+	g.level0 = make([]uint16, g.n0)
+	g.level1 = make([]uint32, g.n1)
+	g.fp = make([]byte, g.n1)
+	for attempt, mul := range mphMultipliers {
+		if attempt > 0 {
+			clear(g.level0)
+			clear(g.level1)
+			clear(g.fp)
+		}
+		g.mul = mul
+		unique, err := g.placeBuckets(n, recs, records, cached)
+		if err != errMphCollision {
+			return unique, err
+		}
 	}
-	members := make([]uint32, r)
-	fill := slices.Clone(start[:n0])
-	for i, h := range hashes {
-		b := g.bucket(h)
-		members[fill[b]] = uint32(i)
-		fill[b]++
-	}
-	fill = nil
-	buckets := make([]uint32, n0)
-	for b := range buckets {
-		buckets[b] = uint32(b)
-	}
-	slices.SortStableFunc(buckets, func(a, b uint32) int {
-		return cmp.Compare(start[b+1]-start[b], start[a+1]-start[a])
-	})
+	return nil, errMphCollision
+}
 
-	occupied := make([]uint64, (n1+63)/64)
+func (g *MphMatcherGroup) placeBuckets(n int, recs []uint32, records iter.Seq[uint32], cached []uint64) ([]uint32, error) {
+	// Keep short keys on the fast path during all three hash passes.
+	shortHash := func(rec uint32) uint64 {
+		p := rec & mphOffMask
+		if g.arena[p] == 255 {
+			return mphMix(mphHash(g.mul, g.recKey(rec)))
+		}
+		return mphMix(mphHash(g.mul, g.arena[p+1:p+1+uint32(g.arena[p])]))
+	}
+	// Fill each bucket backwards, turning end offsets into start offsets.
+	start := make([]uint32, g.n0+1)
+	if cached != nil {
+		for i, rec := range recs {
+			h := mphMix(mphHash(g.mul, g.recKey(rec)))
+			cached[i] = h
+			start[g.bucket(h)]++
+		}
+	} else {
+		for rec := range records {
+			start[g.bucket(shortHash(rec))]++
+		}
+	}
+	for i := 1; i < len(start); i++ {
+		start[i] += start[i-1]
+	}
+	members := make([]uint32, n)
+	if cached != nil {
+		for i, h := range cached {
+			b := g.bucket(h)
+			start[b]--
+			members[start[b]] = uint32(i)
+		}
+	} else {
+		for rec := range records {
+			b := g.bucket(shortHash(rec))
+			start[b]--
+			members[start[b]] = rec
+		}
+	}
+
+	// Bucket widths are usually small. For skewed inputs use the original
+	// sorted order instead of scanning the table once per distinct width.
+	var longest uint32
+	for i := range g.n0 {
+		longest = max(longest, start[i+1]-start[i])
+	}
+	occupied := make([]uint64, (g.n1+63)/64)
+	var hashes []uint64
 	var slots []uint32
-next:
-	for _, b := range buckets {
-		m := members[start[b]:start[b+1]]
-		if len(m) == 0 {
-			break
-		}
-		for i := range m {
-			for j := range i {
-				if hashes[m[i]] == hashes[m[j]] {
-					return errMphCollision // no seed can separate them
+	total := 0
+	for b := range mphBuckets(start, longest) {
+		group := members[start[b]:start[b+1]]
+		if cached == nil && len(group) > 64 {
+			// Merge adjacent duplicates before looking for hash collisions.
+			slices.SortFunc(group, func(x, y uint32) int { return strings.Compare(g.recKey(x), g.recKey(y)) })
+			used := 0
+			for _, rec := range group {
+				if used > 0 && g.recKey(group[used-1]) == g.recKey(rec) {
+					group[used-1] |= rec &^ uint32(mphOffMask)
+					continue
 				}
+				group[used] = rec
+				used++
 			}
+			clear(group[used:])
+			group = group[:used]
 		}
-	search:
-		for seed := range math.MaxUint16 + 1 {
-			slots = slots[:0]
-			for _, ri := range m {
-				s := g.slot(hashes[ri], uint16(seed))
-				if occupied[s/64]&(1<<(s%64)) != 0 || slices.Contains(slots, s) {
-					continue search
+		if len(group) > len(hashes) {
+			hashes = make([]uint64, len(group))
+			slots = make([]uint32, len(group))
+		}
+		if cached != nil {
+			for i, index := range group {
+				h := cached[index]
+				if slices.Contains(hashes[:i], h) {
+					return nil, errMphCollision
 				}
-				slots = append(slots, s)
+				hashes[i] = h
+				group[i] = recs[index]
 			}
-			for k, ri := range m {
-				s := slots[k]
-				occupied[s/64] |= 1 << (s % 64)
-				g.level1[s] = recs[ri]
-				g.fp[s] = uint8(hashes[ri])
+		} else {
+			unique := 0
+			for _, rec := range group {
+				h := shortHash(rec)
+				if j := slices.Index(hashes[:unique], h); j >= 0 {
+					if g.recKey(group[j]) != g.recKey(rec) {
+						return nil, errMphCollision
+					}
+					group[j] |= rec &^ uint32(mphOffMask)
+					continue
+				}
+				hashes[unique] = h
+				group[unique] = rec
+				unique++
 			}
-			g.level0[b] = uint16(seed)
-			continue next
+			clear(group[unique:])
+			group = group[:unique]
 		}
-		return errors.New("strmatcher: no seed found for a bucket in MphMatcherGroup")
+		total += len(group)
+		if err := g.placeBucket(b, group, hashes[:len(group)], slots[:len(group)], occupied); err != nil {
+			return nil, err
+		}
 	}
-	return nil
+	if n-total > n/64 {
+		return slices.DeleteFunc(members, func(rec uint32) bool { return rec == 0 }), nil
+	}
+	return nil, nil
+}
+
+func mphBuckets(start []uint32, longest uint32) iter.Seq[int] {
+	return func(yield func(int) bool) {
+		n := len(start) - 1
+		width := func(i int) uint32 { return start[i+1] - start[i] }
+		if longest <= 64 {
+			for w := longest; w > 0; w-- {
+				for i := range n {
+					if width(i) == w && !yield(i) {
+						return
+					}
+				}
+			}
+			return
+		}
+		order := make([]uint32, 0, n)
+		for i := range n {
+			if width(i) > 0 {
+				order = append(order, uint32(i))
+			}
+		}
+		slices.SortStableFunc(order, func(i, j uint32) int { return cmp.Compare(width(int(j)), width(int(i))) })
+		for _, i := range order {
+			if !yield(int(i)) {
+				return
+			}
+		}
+	}
+}
+
+func (g *MphMatcherGroup) placeBucket(b int, group []uint32, hashes []uint64, slots []uint32, occupied []uint64) error {
+search:
+	for seed := range math.MaxUint16 + 1 {
+		for i, h := range hashes {
+			s := g.slot(h, uint16(seed))
+			if occupied[s/64]&(1<<(s%64)) != 0 || slices.Contains(slots[:i], s) {
+				continue search
+			}
+			slots[i] = s
+		}
+		for i, s := range slots {
+			occupied[s/64] |= 1 << (s % 64)
+			g.level1[s] = group[i]
+			g.fp[s] = byte(hashes[i])
+		}
+		g.level0[b] = uint16(seed)
+		return nil
+	}
+	return errors.New("strmatcher: no seed found for a bucket in MphMatcherGroup")
 }
 
 // mphHash is the suffix hash of s, taken from the right: the hash of s[i:] is the state after reading s[i].

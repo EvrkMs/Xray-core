@@ -811,7 +811,7 @@ type IPSetFactory struct {
 }
 
 func (f *IPSetFactory) GetOrCreateFromGeoIPRules(rules []*GeoIPRule) (*IPSet, error) {
-	key := buildGeoIPRulesKey(rules)
+	key, rules := canonicalGeoIPRules(rules)
 
 	f.Lock()
 	defer f.Unlock()
@@ -824,13 +824,8 @@ func (f *IPSetFactory) GetOrCreateFromGeoIPRules(rules []*GeoIPRule) (*IPSet, er
 
 	ipset, err := f.createFrom(func(add func(*CIDR)) error {
 		for _, r := range rules {
-			cidrs, err := loadIP(r.File, r.Code)
-			if err != nil {
+			if err := loadIP(r.File, r.Code, add); err != nil {
 				return err
-			}
-			for i, c := range cidrs {
-				add(c)
-				cidrs[i] = nil // peak mem
 			}
 		}
 		return nil
@@ -841,7 +836,8 @@ func (f *IPSetFactory) GetOrCreateFromGeoIPRules(rules []*GeoIPRule) (*IPSet, er
 	return ipset, err
 }
 
-func buildGeoIPRulesKey(rules []*GeoIPRule) string {
+// Use the same unique sections for cache lookup and construction.
+func canonicalGeoIPRules(rules []*GeoIPRule) (string, []*GeoIPRule) {
 	rules = slices.Clone(rules)
 
 	sort.Slice(rules, func(i, j int) bool {
@@ -854,17 +850,14 @@ func buildGeoIPRulesKey(rules []*GeoIPRule) string {
 
 	var sb strings.Builder
 	sb.Grow(len(rules) * 20) // geoip.dat:xx,
-	var last *GeoIPRule
-	for i, r := range rules {
-		if i == 0 || (r.File != last.File || r.Code != last.Code) {
-			last = r
-			sb.WriteString(r.File)
-			sb.WriteString(":")
-			sb.WriteString(r.Code)
-			sb.WriteString(",")
-		}
+	rules = slices.CompactFunc(rules, func(a, b *GeoIPRule) bool { return a.File == b.File && a.Code == b.Code })
+	for _, r := range rules {
+		sb.WriteString(r.File)
+		sb.WriteString(":")
+		sb.WriteString(r.Code)
+		sb.WriteString(",")
 	}
-	return sb.String()
+	return sb.String(), rules
 }
 
 func (f *IPSetFactory) CreateFromCIDRs(cidrs []*CIDR) (*IPSet, error) {
@@ -876,8 +869,36 @@ func (f *IPSetFactory) CreateFromCIDRs(cidrs []*CIDR) (*IPSet, error) {
 	})
 }
 
+// Merge consecutive ranges while decoding. Unordered inputs are still
+// normalized by IPSetBuilder, which also handles non-adjacent overlaps.
+type pendingIPSet struct {
+	netipx.IPSetBuilder
+	pending netipx.IPRange
+}
+
+func (b *pendingIPSet) add(p netip.Prefix) {
+	r := netipx.RangeOfPrefix(p)
+	if b.pending.IsValid() {
+		if !r.From().Less(b.pending.From()) && (!b.pending.To().Less(r.From()) || b.pending.To().Next() == r.From()) {
+			if b.pending.To().Less(r.To()) {
+				b.pending = netipx.IPRangeFrom(b.pending.From(), r.To())
+			}
+			return
+		}
+		b.AddRange(b.pending)
+	}
+	b.pending = r
+}
+
+func (b *pendingIPSet) finish() (*netipx.IPSet, error) {
+	if b.pending.IsValid() {
+		b.AddRange(b.pending)
+	}
+	return b.IPSet()
+}
+
 func (f *IPSetFactory) createFrom(yield func(func(*CIDR)) error) (*IPSet, error) {
-	var ipv4Builder, ipv6Builder netipx.IPSetBuilder
+	var ipv4Builder, ipv6Builder pendingIPSet
 
 	err := yield(func(c *CIDR) {
 		ipBytes := c.GetIp()
@@ -896,9 +917,9 @@ func (f *IPSetFactory) createFrom(yield func(func(*CIDR)) error) (*IPSet, error)
 		}
 
 		if addr.Is4() {
-			ipv4Builder.AddPrefix(prefix)
+			ipv4Builder.add(prefix)
 		} else if addr.Is6() {
-			ipv6Builder.AddPrefix(prefix)
+			ipv6Builder.add(prefix)
 		}
 	})
 	if err != nil {
@@ -909,43 +930,38 @@ func (f *IPSetFactory) createFrom(yield func(func(*CIDR)) error) (*IPSet, error)
 	runtime.GC()
 	defer runtime.GC()
 
-	ipv4, err := ipv4Builder.IPSet()
+	ipv4, err := ipv4Builder.finish()
 	if err != nil {
 		return nil, errors.New("failed to build IPv4 set").Base(err)
 	}
-	ipv6, err := ipv6Builder.IPSet()
+	ipv6, err := ipv6Builder.finish()
 	if err != nil {
 		return nil, errors.New("failed to build IPv6 set").Base(err)
 	}
 
-	var has4, has6 bool
-	var max4, max6 int
+	max4, max6 := maxPrefixBits(ipv4), maxPrefixBits(ipv6)
+	return &IPSet{ipv4: ipv4, ipv6: ipv6, max4: max4, max6: max6}, nil
+}
 
-	for _, p := range ipv4.Prefixes() {
-		has4 = true
-		if b := p.Bits(); b > max4 {
-			max4 = b
+// Keep the exact prefix heuristic without materializing every prefix
+// in the normalized set at once.
+func maxPrefixBits(s *netipx.IPSet) uint8 {
+	ranges := s.Ranges()
+	if len(ranges) == 0 {
+		return 0xff
+	}
+	var tmp []netip.Prefix
+	bits := 0
+	for _, r := range ranges {
+		tmp = r.AppendPrefixes(tmp[:0])
+		for _, p := range tmp {
+			bits = max(bits, p.Bits())
 		}
 	}
-	for _, p := range ipv6.Prefixes() {
-		has6 = true
-		if b := p.Bits(); b > max6 {
-			max6 = b
-		}
+	if bits == 0 {
+		return 0xfe
 	}
-
-	if !has4 {
-		max4 = 0xff
-	} else if max4 == 0 {
-		max4 = 0xfe
-	}
-	if !has6 {
-		max6 = 0xff
-	} else if max6 == 0 {
-		max6 = 0xfe
-	}
-
-	return &IPSet{ipv4: ipv4, ipv6: ipv6, max4: uint8(max4), max6: uint8(max6)}, nil
+	return uint8(bits)
 }
 
 func buildOptimizedIPMatcher(f *IPSetFactory, rules []*IPRule) (IPMatcher, error) {
