@@ -1,0 +1,38 @@
+name: GeoSite comparison
+on:
+  push:
+    branches: [ci/geosite-comparison]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      LAB: ${{ github.workspace }}/lab
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Verify datasets and run unmodified package tests
+        run: bash setup.sh
+      - name: Build mobile matchers and prepare shared inputs
+        run: bash compile.sh
+      - name: Compare answers, benchmark and profile
+        run: python3 run.py
+      - name: Summarize and enforce parity with main
+        run: python3 report.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: geosite-${{ github.run_id }}
+          path: |
+            lab/results
+            versions.txt
+            assets.sha256
+          retention-days: 14
