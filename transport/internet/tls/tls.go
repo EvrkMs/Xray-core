@@ -179,8 +179,16 @@ func (c *UConn) ConnectionState() tls.ConnectionState {
 	return state
 }
 
+var globalUTLSSessionCache = utls.NewLRUClientSessionCache(128)
+
 func UClient(c net.Conn, config *tls.Config, fingerprint *utls.ClientHelloID) net.Conn {
-	utlsConn := utls.UClient(c, copyConfig(config), *fingerprint)
+	cfg := copyConfig(config)
+	if !config.SessionTicketsDisabled && config.ClientSessionCache != nil {
+		cfg.ClientSessionCache = globalUTLSSessionCache
+		cfg.AlwaysIncludePSK = true
+		cfg.OmitEmptyPsk = true
+	}
+	utlsConn := utls.UClient(c, cfg, *fingerprint)
 	return &UConn{UConn: utlsConn}
 }
 
