@@ -7,6 +7,11 @@ name: Scheduled assets update
 #       - Wintun (wintun.dll)
 
 on:
+  workflow_call:
+    inputs:
+      prepare-build:
+        type: boolean
+        default: false
   workflow_dispatch:
   schedule:
     # Update GeoData on every day (22:30 UTC)
@@ -22,7 +27,7 @@ on:
 
 jobs:
   geodat:
-    if: github.event.schedule == '30 22 * * *' || github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    if: inputs.prepare-build || github.event.schedule == '30 22 * * *' || github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - name: Restore Geodat Cache
@@ -63,10 +68,10 @@ jobs:
         if: ${{ steps.update.outputs.unhit }}
         with:
           path: resources
-          key: xray-geodat-${{ github.sha }}-${{ github.run_number }}
+          key: xray-geodat-${{ github.run_id }}-${{ github.run_attempt }}
 
   wintun:
-    if: github.event.schedule == '30 22 * * *' || github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    if: inputs.prepare-build || github.event.schedule == '30 22 * * *' || github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     env:
       ASSETVER: 0.14.1
@@ -133,4 +138,4 @@ jobs:
         if: ${{ steps.update.outputs.unhit }}
         with:
           path: resources
-          key: xray-wintun-${{ github.sha }}-${{ github.run_number }}
+          key: xray-wintun-${{ github.run_id }}-${{ github.run_attempt }}
