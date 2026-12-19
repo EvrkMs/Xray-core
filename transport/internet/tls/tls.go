@@ -5,12 +5,9 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"math/big"
-	"runtime"
 	"slices"
-	"sync"
 	"sync/atomic"
 	"time"
-	"weak"
 
 	utls "github.com/refraction-networking/utls"
 	"github.com/xtls/xray-core/common/buf"
@@ -182,25 +179,12 @@ func (c *UConn) ConnectionState() tls.ConnectionState {
 	return state
 }
 
-// A stream reuses its Config across dials, even when the transport rebuilds tls.Config.
-var sessionCaches sync.Map // weak.Pointer[Config] -> utls.ClientSessionCache
-
-func sessionCacheFor(owner *Config) utls.ClientSessionCache {
-	key := weak.Make(owner)
-	if cache, ok := sessionCaches.Load(key); ok {
-		return cache.(utls.ClientSessionCache)
-	}
-	cache, loaded := sessionCaches.LoadOrStore(key, utls.NewLRUClientSessionCache(128))
-	if !loaded {
-		runtime.AddCleanup(owner, func(k weak.Pointer[Config]) { sessionCaches.Delete(k) }, key)
-	}
-	return cache.(utls.ClientSessionCache)
-}
+var globalUTLSSessionCache = utls.NewLRUClientSessionCache(128)
 
 func UClient(c net.Conn, config *tls.Config, fingerprint *utls.ClientHelloID) net.Conn {
 	cfg := copyConfig(config)
-	if r, ok := config.Rand.(*RandCarrier); ok && r.sessionOwner != nil && !config.SessionTicketsDisabled && config.ClientSessionCache != nil {
-		cfg.ClientSessionCache = sessionCacheFor(r.sessionOwner)
+	if !config.SessionTicketsDisabled && config.ClientSessionCache != nil {
+		cfg.ClientSessionCache = globalUTLSSessionCache
 		cfg.AlwaysIncludePSK = true
 		cfg.OmitEmptyPsk = true
 	}
