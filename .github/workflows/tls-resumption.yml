@@ -2,7 +2,7 @@ name: TLS resumption checks
 on:
   workflow_dispatch:
   push:
-    branches: [experiment/tls-resumption-88227214]
+    branches: [ci/tls-resumption]
 permissions:
   contents: read
 jobs:
