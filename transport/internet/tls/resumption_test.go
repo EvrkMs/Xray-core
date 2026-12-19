@@ -7,50 +7,25 @@ import (
 	"io"
 	"net"
 	"net/http/httptest"
-	"runtime"
 	"slices"
-	"sync"
 	"testing"
 	"time"
-	"weak"
 )
 
-func TestResumptionCacheLifetime(t *testing.T) {
-	key := func() weak.Pointer[Config] {
-		owner := &Config{EnableSessionResumption: true}
-		var wg sync.WaitGroup
-		var caches [32]any
-		for i := range caches {
-			wg.Go(func() { caches[i] = sessionCacheFor(owner) })
-		}
-		wg.Wait()
-		for _, cache := range caches {
-			if cache != caches[0] {
-				t.Fatal("concurrent dials created different caches")
-			}
-		}
-		return weak.Make(owner)
-	}()
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
-		runtime.GC()
-		if _, ok := sessionCaches.Load(key); !ok {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatal("cache still registered after its owner was collected")
-}
-
 func TestUTLSResumption(t *testing.T) {
+	globalUTLSSessionCache.Put("example.com", nil)
+	t.Cleanup(func() { globalUTLSSessionCache.Put("example.com", nil) })
 	fixture := httptest.NewTLSServer(nil)
 	defer fixture.Close()
 	roots := x509.NewCertPool()
 	roots.AddCert(fixture.Certificate())
-	for _, enabled := range []bool{false, true} {
+	// Run the disabled case with a ticket already in the cache.
+	for _, enabled := range []bool{true, false} {
 		t.Run(fmt.Sprintf("enabled=%t", enabled), func(t *testing.T) {
 			c := &Config{ServerName: "example.com", Fingerprint: "chrome", NextProtocol: []string{"h2"}, EnableSessionResumption: enabled}
 			fresh := func(owner *Config) *std.Config { cfg := owner.GetTLSConfig(); cfg.RootCAs = roots; return cfg }
 			cfg := fresh(c)
+			// A separate configuration for the same server shares the process-wide cache.
 			other := &Config{ServerName: c.ServerName, Fingerprint: c.Fingerprint, NextProtocol: c.NextProtocol, EnableSessionResumption: enabled}
 			server := &std.Config{Certificates: fixture.TLS.Certificates, MinVersion: std.VersionTLS13, NextProtos: []string{"h2"}}
 			ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -99,7 +74,7 @@ func TestUTLSResumption(t *testing.T) {
 					t.Fatalf("client %v server %v", e, se)
 				}
 				state := conn.ConnectionState()
-				wantOffer := enabled && (i == 1 || i == 3 || i == 4)
+				wantOffer := enabled && i > 0
 				want := wantOffer && i != 3
 				t.Logf("connection=%d ticket=%t PSK=%t resumed=%t ALPN=%s", i+1, issued, offered, resumed, state.NegotiatedProtocol)
 				if offered != wantOffer || resumed != want || state.DidResume != want || state.NegotiatedProtocol != "h2" || (!issued && enabled && i == 0) {

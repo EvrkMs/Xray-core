@@ -356,7 +356,6 @@ func (r *RandCarrier) verifyPeerCert(rawCerts [][]byte, verifiedChains [][]*x509
 }
 
 type RandCarrier struct {
-	sessionOwner         *Config
 	Config               *tls.Config
 	RootCAs              *x509.CertPool
 	VerifyPeerCertByName []string
@@ -396,9 +395,6 @@ func (c *Config) GetTLSConfig(opts ...Option) *tls.Config {
 		VerifyPeerCertificate:  randCarrier.verifyPeerCert,
 	}
 	randCarrier.Config = config
-	if c.EnableSessionResumption {
-		randCarrier.sessionOwner = c
-	}
 	if len(c.VerifyPeerCertByName) > 0 {
 		config.InsecureSkipVerify = true
 	} else {
